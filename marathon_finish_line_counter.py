@@ -13,7 +13,7 @@ What it does:
     * Detection -- YOLOv8n via OpenCV DNN (yolov8n.onnx
       shipped in this package, no torch/ultralytics at
       run time), every 3rd frame, COCO person class,
-      confidence threshold --conf (default 0.25).
+      confidence threshold --conf (default 0.18).
       Detection runs whole-frame plus tiled 2x2 (four
       overlapping 768x432 tiles upscaled to 1280x720):
       the whole frame sees a close runner's feet, which
@@ -32,6 +32,16 @@ What it does:
       way / going back). A hysteresis band either side
       of the line stops a runner standing on the line
       being counted repeatedly.
+    * Re-identification -- each runner gets an appearance
+      signature (HSV colour histogram of torso/legs:
+      shirt and shorts colours). A track that fragments
+      in the crowd and re-forms is matched back to the
+      counted identity by appearance, so the SAME runner
+      is never counted twice: Person 1 stays Person 1
+      even if detection drops and re-acquires them. A
+      large runner first detected already past the line
+      (feet clipped by the frame edge while crossing)
+      and moving down-frame also counts once.
     * Finish rate -- finishers in the trailing 60 s
       window, shown as finishers per minute (in the
       first minute of a run the window is still filling,
@@ -51,10 +61,11 @@ Honest limits -- read before trusting a number:
     * Visible finishers in one view only. Runners hidden
       behind others, outside the line segment, or missed
       by the detector are not counted; a packed finish
-      merges into fewer boxes and under-counts. Counts
-      are track segments, not distinct people -- a track
-      that fragments in the crowd and re-forms across the
-      line can double-count one runner.
+      merges into fewer boxes and under-counts. Re-ID
+      by clothing colour stops a fragmented track
+      double-counting one runner, but two runners in
+      near-identical kit crossing together can still be
+      merged into one identity.
     * Direction is image direction: FINISHER means feet
       crossed the line towards/past the camera. Place
       the camera so the race runs towards it, or flip
@@ -255,10 +266,36 @@ def blob_detections(frame):
     return dets
 
 
+def appearance_hist(frame, box):
+    """HSV colour histogram of the runner's torso and
+    legs (shirt/shorts colours) -- the re-ID signature.
+    Centre crop avoids background and other runners."""
+    x, y, w, h = [int(v) for v in box]
+    x1 = max(0, x + int(w * 0.25)); x2 = min(
+        frame.shape[1], x + int(w * 0.75))
+    y1 = max(0, y + int(h * 0.15)); y2 = min(
+        frame.shape[0], y + int(h * 0.85))
+    if x2 - x1 < 6 or y2 - y1 < 12:
+        return None
+    crop = frame[y1:y2, x1:x2]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [18, 8],
+                        [0, 180, 0, 256])
+    cv2.normalize(hist, hist)
+    return hist
+
+
+def hist_similarity(a, b):
+    if a is None or b is None:
+        return 0.0
+    return float(cv2.compareHist(a, b,
+                                 cv2.HISTCMP_CORREL))
+
+
 class Track:
     _next = 1
 
-    def __init__(self, box, t):
+    def __init__(self, box, t, hist=None):
         self.id = Track._next
         Track._next += 1
         self.box = box
@@ -271,6 +308,11 @@ class Track:
         self.pending_side = 0
         self.pending_count = 0
         self.zone_since = None
+        self.hist = hist
+        self.counted = False
+        self.finisher_no = None
+        self.born_side = self.side
+        self.born_t = t
 
     @staticmethod
     def _centre(box):
@@ -306,6 +348,7 @@ class Monitor:
         self._last_t = None
         # flag name -> [since, fired, count, active, last]
         self.flags = {}
+        self.counted_identities = []  # (hist, t, x)
 
     def reset_inflight(self, t):
         self.events.append(
@@ -343,7 +386,7 @@ class Monitor:
         return sum(1 for ft in self.finish_times
                    if t - ft <= 60.0)
 
-    def update(self, dets, t):
+    def update(self, dets, t, frame=None):
         self.rounds += 1
         dt = 0.0 if self._last_t is None else t - self._last_t
         self._last_t = t
@@ -366,12 +409,32 @@ class Monitor:
                 continue
             matched_t.add(id(tr)); matched_d.add(id(det))
             tr.update(det[0], t, dt)
+            if frame is not None and det[0][3] > 90:
+                h = appearance_hist(frame, det[0])
+                if h is not None:
+                    tr.hist = h
         for tr in self.tracks:
             if id(tr) not in matched_t:
                 tr.missed += 1
         for det in dets:
             if id(det) not in matched_d:
-                self.tracks.append(Track(det[0], t))
+                hist = appearance_hist(frame, det[0]) \
+                    if frame is not None else None
+                tr = Track(det[0], t, hist)
+                # Re-ID: if this looks like a runner who
+                # was already counted (same kit colours,
+                # recent, nearby), it is the same person
+                # re-acquired -- never count them again.
+                if hist is not None:
+                    for ch, ct, cx in \
+                            self.counted_identities:
+                        if t - ct <= 4.0 and abs(
+                                feet_of(det[0])[0] - cx) < 420 \
+                                and hist_similarity(
+                                    hist, ch) > 0.72:
+                            tr.counted = True
+                            break
+                self.tracks.append(tr)
                 self.tracks_total += 1
         self.tracks = [tr for tr in self.tracks
                        if tr.missed <= 15]
@@ -405,14 +468,19 @@ class Monitor:
                     tr.pending_side = side
                     tr.pending_count = 1
                 if tr.pending_count >= 2:
-                    if side == 1:
+                    if side == 1 and not tr.counted:
+                        tr.counted = True
+                        if tr.hist is not None:
+                            self.counted_identities.append(
+                                (tr.hist, t, feet[0]))
                         self.finishers += 1
+                        tr.finisher_no = self.finishers
                         self.finish_times.append(t)
                         self.events.append(
                             (t, f"FINISHER #{tr.id} crossed "
                                 f"the line (total "
                                 f"{self.finishers})"))
-                    else:
+                    elif side == -1:
                         self.reverse += 1
                         self.events.append(
                             (t, f"REVERSE #{tr.id} crossed "
@@ -426,6 +494,26 @@ class Monitor:
                     tr.side = side
                 tr.pending_side = 0
                 tr.pending_count = 0
+            # Born past the line: a big runner first seen
+            # below the line, moving down-frame, crossed
+            # while clipped/undetected -- count once.
+            if (not tr.counted and tr.born_side >= 0
+                    and feet[1] > LINE_Y + HYST
+                    and tr.box[3] > 200
+                    and (tr.vel[1] > 0 or tr.vel[0] > 30)
+                    and LINE_X[0] <= feet[0] <= LINE_X[1]
+                    and t - tr.born_t >= 0.13):
+                tr.counted = True
+                if tr.hist is not None:
+                    self.counted_identities.append(
+                        (tr.hist, t, feet[0]))
+                self.finishers += 1
+                tr.finisher_no = self.finishers
+                self.finish_times.append(t)
+                self.events.append(
+                    (t, f"FINISHER #{tr.id} first seen past "
+                        f"the line (total "
+                        f"{self.finishers})"))
             in_band = (LINE_X[0] <= feet[0] <= LINE_X[1]
                        and abs(feet[1] - LINE_Y)
                        <= self.args.line_band)
@@ -559,13 +647,15 @@ def draw_canvas(frame, mon, t):
         feet = feet_of(tr.box)
         cv2.circle(small, (int(feet[0] * sx),
                            int(feet[1] * sy)), 5, col, -1)
-        label = f"#{tr.id}"
-        ly = max(24, q1[1])
-        cv2.rectangle(small, (q1[0], ly - 24),
-                      (q1[0] + 14 + len(label) * 11, ly),
-                      (20, 20, 20), -1)
-        cv2.putText(small, label, (q1[0] + 6, ly - 7),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+        if tr.finisher_no is not None:
+            label = f"F{tr.finisher_no}"
+            ly = max(24, q1[1])
+            cv2.rectangle(small, (q1[0], ly - 24),
+                          (q1[0] + 14 + len(label) * 11, ly),
+                          (20, 20, 20), -1)
+            cv2.putText(small, label, (q1[0] + 6, ly - 7),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                        col, 2)
     canvas[:VIDEO_H, :VIDEO_W] = small
     by = VIDEO_H
     active = mon.active_flags()
@@ -635,7 +725,7 @@ def main():
                     default=6.0)
     ap.add_argument("--line-band", type=int, default=45)
     ap.add_argument("--flag-seconds", type=float, default=3.0)
-    ap.add_argument("--conf", type=float, default=0.25)
+    ap.add_argument("--conf", type=float, default=0.18)
     ap.add_argument("--no-display", action="store_true")
     args = ap.parse_args()
 
@@ -677,10 +767,10 @@ def main():
                 if not ok:
                     break
             frame = cv2.resize(frame, (WORK_W, WORK_H))
-        if i % 3 == 0:
+        if i % 2 == 0:
             dets = blob_detections(frame) if args.simulate \
                 else detector.detect(frame)
-            mon.update(dets, t)
+            mon.update(dets, t, frame)
         canvas = draw_canvas(frame, mon, t)
         writer.write(canvas)
         if not args.no_display:

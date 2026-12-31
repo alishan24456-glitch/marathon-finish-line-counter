@@ -10,8 +10,8 @@ Built by Abdul Hanan.
 ## What it does
 
 - **Detection:** YOLOv8n via OpenCV DNN (`yolov8n.onnx` shipped in
-  this package, no torch/ultralytics at run time), every 3rd frame,
-  COCO person class, confidence threshold `--conf` (default 0.25).
+  this package, no torch/ultralytics at run time), every 2nd frame,
+  COCO person class, confidence threshold `--conf` (default 0.18).
   Detection runs whole-frame plus tiled 2×2 (four overlapping
   768×432 tiles upscaled to 1280×720): the whole frame sees a close
   runner's feet, which every tile clips, and the tiles find runners
@@ -27,6 +27,13 @@ Built by Abdul Hanan.
   2-round confirmation stop a runner standing on the line — or a
   one-round partial box as they pass the camera — being counted
   repeatedly or in the wrong direction.
+- **Re-identification (no double counting):** each runner gets an
+  appearance signature (HSV colour histogram of shirt/shorts). A
+  track that fragments in the crowd and re-forms is matched back to
+  the counted identity, so the same runner is never counted twice.
+  Counted runners are labelled F1, F2, F3... in order, no jumps.
+  A large runner first detected already past the line (feet clipped
+  while crossing) and moving down-frame also counts once.
 - **Finish rate:** finishers in the trailing 60 s window, shown as
   finishers per minute (in the first minute the window is still
   filling, so it understates the true pace).
@@ -43,12 +50,9 @@ Built by Abdul Hanan.
 - **Visible finishers in one view only.** Runners hidden behind
   others, outside the line segment, or missed by the detector are
   not counted; a packed finish merges into fewer boxes and
-  under-counts. Counts are track segments, not distinct people
-  (82 track segments in the 30 s demo) — a track that fragments in
-  the crowd and re-forms across the line can double-count one
-  runner, and a runner first seen already on the line is not
-  counted at all (the first runner in the demo clip is missed this
-  way, once per loop).
+  under-counts. Clothing-colour re-ID stops a fragmented track
+  double-counting one runner, but two runners in near-identical
+  kit crossing together can still merge into one identity.
 - **Direction is image direction:** FINISHER means feet crossed the
   line towards/past the camera. Place the camera so the race runs
   towards it, or flip the meaning for your setup.
@@ -63,19 +67,19 @@ Built by Abdul Hanan.
 
 Real-mode run on fresh free-licence Pexels footage (Zurich marathon
 runners approaching and passing a fixed camera, video 11769129,
-https://www.pexels.com/video/11769129/ — 8.8 s clip looped to
-30 s, tracks reset at each wrap, finisher totals kept, so the same
-runners are counted again each loop): 900 frames, 300 detection
-rounds, 1,906 person detections, 82 track segments, peak 10
-runners in view, **28 finishers** (8 per full loop), **0 reverse
-crossings**, peak 3 in the finish zone, longest line dwell 0.9 s,
-finish rate 28/min trailing-60 s at the end (56.2/min overall —
-inflated by the looping, stated plainly). **FINISH SURGE fired
-once** (7.5 s) on the real footage. **LINE BLOCKED did not fire**
-— nobody stops on the line in this clip. Plainly: there is no
-finish arch, tape, or painted finish line in this footage — the
-line is virtual, drawn across the road, and this is a mid-race
-street section, not an actual finish straight.
+https://www.pexels.com/video/11769129/ — single 8.8 s pass, NOT
+looped): 265 frames, 132 detection rounds, 882 person detections,
+28 track segments, peak 10 runners in view, **10 finishers**
+(labelled F1-F10 in order), **0 reverse crossings**, peak 3 in the
+finish zone, longest line dwell 0.9 s. Manual frame-by-frame audit:
+11 runners visibly pass the camera; the system counts 10 — one
+runner occluded behind another at the line is missed, stated
+plainly. No runner is counted twice. **FINISH SURGE fired once**
+(7.0 s) on the real footage. **LINE BLOCKED did not fire** — nobody
+stops on the line in this clip. Plainly: there is no finish arch,
+tape, or painted finish line in this footage — the line is virtual,
+drawn across the road, and this is a mid-race street section, not
+an actual finish straight.
 
 Simulation (`--simulate`, rendered finish straight with the same
 line, same pipeline, judged from rendered pixels only — internal
